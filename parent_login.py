@@ -548,6 +548,16 @@ def dashboard():
 
     student_balance = outstanding(s, adm)
     late_fees = {m: month_late_fee(s, adm, m) for m in MONTHS}
+    month_options = [
+        {
+            "month": m,
+            "fee_balance": balance(s, adm, m),
+            "late_fee": month_late_fee(s, adm, m),
+            "total": round(balance(s, adm, m) + month_late_fee(s, adm, m), 2)
+        }
+        for m in MONTHS
+        if balance(s, adm, m) + month_late_fee(s, adm, m) > 0
+    ]
 
     return render_template(
         "parent_dashboard.html",
@@ -566,6 +576,7 @@ def dashboard():
         paid_months=[m for m in MONTHS if paid_status(s, adm, m)],
         month_balances={m: balance(s, adm, m) for m in MONTHS},
         month_late_fees=late_fees,
+        month_options=month_options,
         months=MONTHS,
         selected_month=selected,
         razorpay_key_id=KEY,
@@ -589,35 +600,46 @@ def create_order():
         return jsonify(error="Razorpay keys are not configured."), 503
 
     adm = request.form.get("admission_code", "").strip().upper()
-    m = request.form.get("month") or request.form.get("selected_month") or ""
-    s = master_col.find_one({"adm_code": adm})
+    if session.get("admission_code") != adm:
+        return jsonify(error="Please login again to continue."), 401
 
-    if not s:
+    raw_months = request.form.get("months", "").strip()
+    selected_months = [m.strip() for m in raw_months.split(",") if m.strip()]
+    if not selected_months:
+        single = request.form.get("month") or request.form.get(
+            "selected_month") or ""
+        selected_months = [single] if single else []
+
+    if (not selected_months or any(m not in MONTHS for m in selected_months)
+            or len(selected_months) != len(set(selected_months))):
+        return jsonify(error="Please select valid fee months."), 400
+
+    selected_months.sort(key=MONTHS.index)
+    student = master_col.find_one({"adm_code": adm})
+    if not student:
         return jsonify(error="Student not found"), 404
 
-    if m and m not in MONTHS:
-        return jsonify(error="Invalid month"), 400
-
+    max_amount = round(sum(
+        balance(student, adm, m) + month_late_fee(student, adm, m)
+        for m in selected_months
+    ), 2)
     amount = money(request.form.get("paid"))
 
-    if m:
-        max_amount = payable(s, adm, m)
-        if amount <= 0 or amount > max_amount + 0.01:
-            return jsonify(error=f"Maximum payable amount including late fee is ₹{max_amount:.2f}"), 400
-    elif amount <= 0:
-        return jsonify(error="Invalid amount"), 400
+    if max_amount <= 0 or abs(amount - max_amount) > 0.01:
+        return jsonify(error=f"Selected months payable amount is ₹{max_amount:.2f}. Please refresh and try again."), 400
 
     try:
         order = rz.order.create({
-            "amount": int(round(amount * 100)),
+            "amount": int(round(max_amount * 100)),
             "currency": "INR",
-            "payment_capture": "1"
+            "payment_capture": "1",
+            "notes": {"admission_code": adm, "months": ",".join(selected_months)}
         })
-
         return jsonify(
             order_id=order["id"],
             admission_code=adm,
-            amount=int(round(amount * 100))
+            months=selected_months,
+            amount=int(round(max_amount * 100))
         )
     except Exception as e:
         app.logger.exception("Razorpay order creation failed")
@@ -641,38 +663,55 @@ def verify_payment():
         })
 
         payment = rz.payment.fetch(d["payment_id"])
+        order_info = rz.order.fetch(d["order_id"])
 
         if payment.get("status") != "captured":
             return jsonify(status="failed")
 
+        order_notes = order_info.get("notes", {}) or {}
         adm = str(d.get("admission_code", "")).strip().upper()
-        month_selected = d.get("month")
+        if session.get("admission_code") != adm:
+            return jsonify(status="error", message="Please login again to continue."), 401
+
+        selected_months = d.get("months") or (
+            [d.get("month")] if d.get("month") else [])
+        if not isinstance(selected_months, list):
+            return jsonify(status="error", message="Invalid selected months"), 400
+        selected_months = [str(m).strip() for m in selected_months]
+        if (not selected_months or any(m not in MONTHS for m in selected_months)
+                or len(selected_months) != len(set(selected_months))):
+            return jsonify(status="error", message="Invalid selected months"), 400
+        selected_months.sort(key=MONTHS.index)
+        month_selected = selected_months[-1]
+        if (str(order_notes.get("admission_code", "")).upper() != adm
+                or order_notes.get("months", "") != ",".join(selected_months)):
+            return jsonify(status="error", message="Order details do not match selected months."), 400
         student = master_col.find_one({"adm_code": adm})
 
         if not student:
             return jsonify(status="error", message="Student not found"), 404
-
-        if month_selected not in MONTHS:
-            return jsonify(status="error", message="Invalid month"), 400
 
         collected_total = money(d.get("paid"))
 
         if int(round(collected_total * 100)) != int(payment.get("amount", 0)):
             return jsonify(status="error", message="Payment amount mismatch"), 400
 
-        max_payable = payable(student, adm, month_selected)
+        max_payable = round(sum(
+            balance(student, adm, m) + month_late_fee(student, adm, m)
+            for m in selected_months
+        ), 2)
 
-        if collected_total <= 0 or collected_total > max_payable + 0.01:
+        if collected_total <= 0 or abs(collected_total - max_payable) > 0.01:
             return jsonify(
                 status="error",
-                message=f"Maximum payable amount including late fee is ₹{max_payable:.2f}"
+                message=f"Selected months payable amount is ₹{max_payable:.2f}. Please refresh and try again."
             ), 400
 
         remaining = collected_total
         details = {}
         receipt_head_totals = {k: 0.0 for k in HEADS}
 
-        for month in MONTHS[:MONTHS.index(month_selected) + 1]:
+        for month in selected_months:
             base_due = balance(student, adm, month)
             fine_due = month_late_fee(student, adm, month)
 
@@ -793,13 +832,35 @@ def verify_payment():
 
         tran_col.insert_one(transaction)
 
-        master_col.update_one(
-            {"adm_code": adm},
-            {
-                "$inc": {"paid_fee": fee_paid_total},
-                "$set": {"balance_fee": new_balance}
+        # Save status only in fields such as april_status, may_status.
+        # Do not create separate April/May fields or month-wise paid amounts.
+        month_master_updates = {}
+        remove_old_month_fields = {}
+        for month in details:
+            total_month_fee = money(fee(student, month))
+            paid_for_month = money(month_paid(adm, month))
+
+            if paid_for_month >= total_month_fee - 0.01:
+                month_status = "Paid"
+            elif paid_for_month > 0:
+                month_status = "Partial"
+            else:
+                month_status = "Unpaid"
+
+            month_master_updates[f"{month.lower()}_status"] = month_status
+            remove_old_month_fields[month] = ""
+
+        master_update = {
+            "$inc": {"paid_fee": fee_paid_total},
+            "$set": {
+                "balance_fee": new_balance,
+                **month_master_updates
             }
-        )
+        }
+        if remove_old_month_fields:
+            master_update["$unset"] = remove_old_month_fields
+
+        master_col.update_one({"adm_code": adm}, master_update)
 
         return jsonify(
             status="success",

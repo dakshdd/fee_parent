@@ -269,6 +269,51 @@
       font-weight: 600
     }
 
+
+    .month-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 9px;
+    }
+
+    .month-option {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 11px;
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      background: #f8fafc;
+      cursor: pointer;
+    }
+
+    .month-option:has(input:checked) {
+      border: 2px solid #2563eb;
+      background: #eff6ff;
+      padding: 10px;
+    }
+
+    .month-option input {
+      margin: 0 5px 0 0;
+      accent-color: #2563eb;
+    }
+
+    .month-name {
+      font-weight: 700;
+      font-size: 13px;
+    }
+
+    .month-amount {
+      font-size: 15px;
+      font-weight: 700;
+      color: #15803d;
+    }
+
+    .month-option small {
+      color: #64748b;
+      font-size: 10px;
+    }
+
     @media(max-width:600px) {
       .container {
         padding: 9px
@@ -344,60 +389,43 @@
       </div>
     </div>
 
-    <!-- FEE DETAILS -->
+    <!-- MULTI-MONTH FEE PAYMENT -->
     <div class="card">
-      <h2>💳 Fee Details</h2>
+      <h2>💳 Fee Payment</h2>
+      <p style="font-size:12px;color:#64748b;margin:-5px 0 12px">Select one or more pending months. You can pay them
+        together in a single transaction.</p>
 
-      <div class="fee">
-        <div class="fee-box">
-          <span>Selected Month</span>
-          <strong>{{ selected_month }}</strong>
-        </div>
+      <div class="month-grid" id="monthGrid">
+        {% for item in month_options %}
+        <label class="month-option">
+          <input type="checkbox" class="month-check" value="{{ item.month }}" data-fee="{{ item.fee_balance }}"
+            data-fine="{{ item.late_fee }}" {% if item.month==selected_month %}checked{% endif %}>
+          <span class="month-name">{{ item.month }}</span>
+          <span class="month-amount">₹{{ "%.2f"|format(item.total|float) }}</span>
+          <small>Fee ₹{{ "%.2f"|format(item.fee_balance|float) }} · Fine ₹{{ "%.2f"|format(item.late_fee|float)
+            }}</small>
+        </label>
+        {% else %}
+        <p style="color:#16a34a;font-weight:600">All fees are paid ✓</p>
+        {% endfor %}
+      </div>
 
-        <div class="fee-box">
-          <span>Monthly School Fee</span>
-          <strong>₹{{ "%.2f"|format(current_fee|float) }}</strong>
-        </div>
-
-        <div class="fee-box fine-box">
-          <span>Late Fee Fine</span>
-          <strong>₹{{ "%.2f"|format(current_late_fee|float) }}</strong>
-        </div>
-
-        <div class="fee-box balance">
-          <span>Outstanding School Fee</span>
-          <strong>
-            ₹{% set ns = namespace(total=0) %}
-            {% for m, v in month_balances.items() %}
-            {% set ns.total = ns.total + (v|float) %}
-            {% endfor %}
-            {{ "%.2f"|format(ns.total) }}
-          </strong>
-        </div>
+      <div class="fee" style="margin-top:14px">
+        <div class="fee-box balance"><span>Selected Months</span><strong id="selectedCount">0</strong></div>
+        <div class="fee-box"><span>School Fee</span><strong id="selectedFee">₹0.00</strong></div>
+        <div class="fee-box fine-box"><span>Late Fee Fine</span><strong id="selectedFine">₹0.00</strong></div>
       </div>
 
       <div class="total-box">
-        <span>Total Payable (School Fee + Late Fine)</span>
-        <strong>₹{{ "%.2f"|format(total|float) }}</strong>
+        <span>Total Payable (Selected Months)</span>
+        <strong id="selectedTotal">₹0.00</strong>
         <div style="clear:both"></div>
       </div>
 
-      <input type="hidden" id="paid" value="{{ total }}">
-
       <div class="pay-row">
-        <small style="color:#64748b">
-          School Fee: ₹{{ "%.2f"|format(current_fee|float) }} + Fine: ₹{{ "%.2f"|format(current_late_fee|float) }}
-        </small>
-
-        <button id="payBtn" class="pay-btn" {% if total|float <=0 %}disabled{% endif %}>
-          {% if total|float > 0 %}
-          Pay ₹{{ "%.2f"|format(total|float) }}
-          {% else %}
-          Paid ✓
-          {% endif %}
-        </button>
+        <small style="color:#64748b">One payment · One combined receipt</small>
+        <button id="payBtn" class="pay-btn" disabled>Pay ₹0.00</button>
       </div>
-
       <div id="payment-status"></div>
     </div>
 
@@ -467,13 +495,7 @@
   <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
   <script>
     const payBtn = document.getElementById("payBtn");
-
-    payBtn.onclick = function (e) {
-      e.preventDefault();
-
-      const paid = parseFloat(document.getElementById("paid").value || 0);
-      const month = {{ selected_month| tojson
-    }};
+    const checks = [...document.querySelectorAll(".month-check")];
     const admCode = {{ student.adm_code| tojson }};
     const studentName = {{ student.student_name| tojson }};
     const studentClass = {{ student.class| tojson }};
@@ -481,94 +503,67 @@
     const photo = {{ photo| tojson }};
     const schoolName = {{ school.name| tojson }};
 
-    if (paid <= 0) {
-      showStatus("Invalid payment amount.", false);
-      return;
+    function selectedPayment() {
+      const selected = checks.filter(x => x.checked);
+      const fee = selected.reduce((sum, x) => sum + Number(x.dataset.fee || 0), 0);
+      const fine = selected.reduce((sum, x) => sum + Number(x.dataset.fine || 0), 0);
+      return { months: selected.map(x => x.value), fee, fine, total: Math.round((fee + fine) * 100) / 100 };
     }
 
-    payBtn.disabled = true;
-    payBtn.innerText = "Processing...";
+    function updateTotal() {
+      const p = selectedPayment();
+      document.getElementById("selectedCount").innerText = p.months.length;
+      document.getElementById("selectedFee").innerText = "₹" + p.fee.toFixed(2);
+      document.getElementById("selectedFine").innerText = "₹" + p.fine.toFixed(2);
+      document.getElementById("selectedTotal").innerText = "₹" + p.total.toFixed(2);
+      payBtn.innerText = p.total > 0 ? "Pay ₹" + p.total.toFixed(2) : "Select Month(s)";
+      payBtn.disabled = p.total <= 0;
+    }
+    checks.forEach(x => x.addEventListener("change", updateTotal));
+    updateTotal();
 
-    fetch("/create_order", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        paid: paid,
-        admission_code: admCode,
-        month: month
-      })
-    })
-      .then(res => res.json())
-      .then(orderData => {
-        if (!orderData.order_id) {
-          throw new Error(orderData.error || orderData.message || "Order creation failed");
-        }
+    payBtn.onclick = async function (e) {
+      e.preventDefault();
+      const p = selectedPayment();
+      if (!p.months.length || p.total <= 0) { showStatus("Please select at least one pending month.", false); return; }
+      payBtn.disabled = true;
+      payBtn.innerText = "Processing...";
+      try {
+        const response = await fetch("/create_order", {
+          method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ paid: p.total.toFixed(2), admission_code: admCode, months: p.months.join(",") })
+        });
+        const orderData = await response.json();
+        if (!response.ok || !orderData.order_id) throw new Error(orderData.error || "Order creation failed");
 
         const options = {
           key: {{ razorpay_key_id| tojson
-      }},
-        amount: orderData.amount,
-        currency: "INR",
-        name: schoolName,
-        description: "Fee and late fine for " + month,
-        order_id: orderData.order_id,
-
-        handler: function (response) {
-          fetch("/verify_payment", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              order_id: response.razorpay_order_id,
-              payment_id: response.razorpay_payment_id,
-              signature: response.razorpay_signature,
-              admission_code: admCode,
-              student_name: studentName,
-              class: studentClass,
-              father_name: fatherName,
-              photo: photo,
-              month: month,
-              paid: paid
-            })
-          })
-            .then(res => res.json())
-            .then(data => {
-              if (data.status === "success") {
-                showStatus("Payment successful!", true);
-                setTimeout(() => window.location.reload(), 1500);
-              } else {
-                showStatus("Payment failed: " + (data.message || "Please contact school."), false);
-                payBtn.disabled = false;
-                payBtn.innerText = "Pay ₹" + paid.toFixed(2);
-              }
-            })
-            .catch(error => {
-              showStatus(error.message, false);
-              payBtn.disabled = false;
-            });
-        },
-
-        modal: {
-        ondismiss: function () {
-          payBtn.disabled = false;
-          payBtn.innerText = "Pay ₹" + paid.toFixed(2);
-        }
-      }
+      }}, amount: orderData.amount, currency: "INR",
+        name: schoolName, description: "Fee payment for " + p.months.join(", "), order_id: orderData.order_id,
+          handler: async function (r) {
+            try {
+              const vr = await fetch("/verify_payment", {
+                method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  order_id: r.razorpay_order_id, payment_id: r.razorpay_payment_id,
+                  signature: r.razorpay_signature, admission_code: admCode, student_name: studentName,
+                  class: studentClass, father_name: fatherName, photo: photo, months: p.months, paid: p.total
+                })
+              });
+              const data = await vr.json();
+              if (data.status === "success") { showStatus("Payment successful! Receipt: " + data.receipt_no, true); setTimeout(() => window.location.reload(), 1800); }
+              else throw new Error(data.message || "Please contact school.");
+            } catch (err) { showStatus("Payment failed: " + err.message, false); payBtn.disabled = false; updateTotal(); }
+          },
+    modal: { ondismiss: function () { payBtn.disabled = false; updateTotal(); } }
         };
-
     new Razorpay(options).open();
-    })
-    .catch (error => {
-      showStatus(error.message || "Unable to start payment.", false);
-      payBtn.disabled = false;
-      payBtn.innerText = "Pay ₹" + paid.toFixed(2);
-    });
-};
+      } catch (err) { showStatus(err.message || "Unable to start payment.", false); payBtn.disabled = false; updateTotal(); }
+    };
 
     function showStatus(message, success) {
       const box = document.getElementById("payment-status");
-      box.style.display = "block";
-      box.style.background = success ? "#16a34a" : "#dc2626";
-      box.innerText = message;
+      box.style.display = "block"; box.style.background = success ? "#16a34a" : "#dc2626"; box.innerText = message;
     }
   </script>
 </body>
