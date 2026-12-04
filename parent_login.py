@@ -1,5 +1,6 @@
 
 import os
+from transport_schedule import transport_due
 from datetime import datetime, timezone, timedelta, date
 from types import SimpleNamespace
 
@@ -66,32 +67,15 @@ def receipt():
 
 
 def fee(s, m):
-    total = money(s.get("tuition_fee"))
-
-    for k in ("devl_fee", "eclass", "science", "computer", "kgarten"):
-        total += money(s.get(k)) / 12
-
-    transport = money(s.get("transport_total")) / \
-        10.5 if s.get("transport_total") else 0
-    total += transport / 2 if m == "May" else 0 if m == "June" else transport
-
-    if m == "April":
-        total += money(s.get("admission_fee")) + money(s.get("annual_fee"))
-
-    return round(total, 2)
+    return round(sum(monthly_heads(s, m).values()), 2)
 
 
 def monthly_heads(s, m):
-    transport = money(s.get("transport_total")) / \
-        10.5 if s.get("transport_total") else 0
-
     return {
         "admission_fee": money(s.get("admission_fee")) if m == "April" else 0,
         "annual_fee": money(s.get("annual_fee")) if m == "April" else 0,
         "tuition_fee": money(s.get("tuition_fee")),
-        "transport_fee": round(
-            transport / 2 if m == "May" else 0 if m == "June" else transport, 2
-        ),
+        "transport_fee": transport_due(s, m),
         "devl_fee": round(money(s.get("devl_fee")) / 12, 2),
         "eclass": round(money(s.get("eclass")) / 12, 2),
         "science": round(money(s.get("science")) / 12, 2),
@@ -123,36 +107,43 @@ def tx_paid(t, m=None):
     return money(t.get("paid_amount", t.get("paid", t.get("amount_paid", 0))))
 
 
+def active_transactions(adm):
+    return [t for t in tran_col.find({"adm_code": adm}).sort([("date", 1), ("_id", 1)])
+            if not t.get("is_cancelled") and str(t.get("status", "")).strip().lower()
+            not in ("cancelled", "canceled", "void", "reversed")]
+
+
 def month_paid(adm, m):
-    return round(sum(
-        tx_paid(t, m)
-        for t in tran_col.find({"adm_code": adm})
-        if m in tx_months(t)
-    ), 2)
+    student = master_col.find_one({"adm_code": adm}) or {}
+    paid = dict.fromkeys(MONTHS, 0.0)
+    for t in active_transactions(adm):
+        md = t.get("month_details")
+        if isinstance(md, dict) and md:
+            for month in MONTHS:
+                if month in md:
+                    paid[month] = round(paid[month] + tx_paid(t, month), 2)
+            continue
+        remaining = tx_paid(t)
+        for month in MONTHS:
+            if month not in tx_months(t):
+                continue
+            part = min(remaining, max(fee(student, month) - paid[month], 0))
+            paid[month] = round(paid[month] + part, 2)
+            remaining = round(remaining - part, 2)
+            if remaining <= 0:
+                break
+    return paid[m]
 
 
 def month_head_paid(adm, m):
     student = master_col.find_one({"adm_code": adm}) or {}
-    paid = {k: 0.0 for k in HEADS}
-
-    for t in tran_col.find({"adm_code": adm}):
-        md = t.get("month_details") or {}
-        detail = md.get(m, {}) if isinstance(md, dict) else {}
-        heads = detail.get("heads", {}) if isinstance(detail, dict) else {}
-
-        if heads:
-            for k in HEADS:
-                paid[k] += money((heads.get(k) or {}).get("paid", 0))
-
-    legacy = max(month_paid(adm, m) - sum(paid.values()), 0)
+    remaining = min(month_paid(adm, m), fee(student, m))
     totals = monthly_heads(student, m)
-
-    for k in HEADS:
-        allocation = min(legacy, max(totals[k] - paid[k], 0))
-        paid[k] += allocation
-        legacy -= allocation
-
-    return {k: round(v, 2) for k, v in paid.items()}
+    paid = {}
+    for key in HEADS:
+        paid[key] = round(min(remaining, totals[key]), 2)
+        remaining = round(remaining - paid[key], 2)
+    return paid
 
 
 def month_balance(adm, m):
@@ -175,14 +166,13 @@ def month_balance(adm, m):
 
 
 def balance(s, adm, m):
-    b = month_balance(adm, m)
-    return max(b, 0) if b is not None else round(max(fee(s, m) - month_paid(adm, m), 0), 2)
+    return round(max(fee(s, m) - month_paid(adm, m), 0), 2)
 
 
 def month_late_fee_paid(adm, m):
     total = 0
 
-    for t in tran_col.find({"adm_code": adm}):
+    for t in active_transactions(adm):
         d = (t.get("month_details") or {}).get(m, {})
 
         if isinstance(d, dict):
@@ -196,7 +186,7 @@ def month_late_fee_paid(adm, m):
 def month_late_fee_assessed(adm, m):
     assessed = 0
 
-    for t in tran_col.find({"adm_code": adm}):
+    for t in active_transactions(adm):
         d = (t.get("month_details") or {}).get(m, {})
 
         if isinstance(d, dict):
@@ -251,7 +241,7 @@ def outstanding(s, adm):
 def history(adm):
     rows = []
 
-    for x in tran_col.find({"adm_code": adm}).sort("date", -1):
+    for x in reversed(active_transactions(adm)):
         x["month"] = ", ".join(tx_months(x))
         rows.append(SimpleNamespace(**x))
 
@@ -886,6 +876,9 @@ def logout():
     flash("You have been logged out.", "success")
     return redirect(url_for("login"))
 
+
+from school_communication import communication_bp
+app.register_blueprint(communication_bp)
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=True)
