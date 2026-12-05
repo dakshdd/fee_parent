@@ -359,7 +359,8 @@ def parent_attendance_api():
                 "adm_code": adm,
                 "student_name": student.get("student_name", ""),
                 "class": student.get("class", ""),
-                "section": student.get("sec", student.get("section", ""))
+                "section": student.get("sec", student.get("section", "")),
+                "photo": student.get("photo", "")
             },
             "attendance": attendance
         }), 200
