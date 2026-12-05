@@ -3,6 +3,8 @@ import os
 from transport_schedule import transport_due
 from datetime import datetime, timezone, timedelta, date
 from types import SimpleNamespace
+from flask import Response
+photos = None
 
 import razorpay
 from dotenv import load_dotenv
@@ -17,6 +19,7 @@ from db import (
     get_school, attendance_collection
 )
 from parent_homework import homework_bp
+photos = master_col.database["students_photos"]
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
@@ -292,6 +295,25 @@ def api_login():
     except Exception:
         app.logger.exception("Parent API login failed")
         return jsonify(success=False, message="Unable to process login"), 500
+
+
+@app.route("/api/parent/photo", methods=["GET"])
+def parent_photo_api():
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return jsonify(success=False), 401
+    try:
+        data = URLSafeTimedSerializer(app.secret_key, salt="parent-homework").loads(auth[7:].strip(), max_age=30 * 24 * 60 * 60)
+        adm = data["adm_code"]
+    except Exception:
+        return jsonify(success=False), 401
+    student = master_col.find_one({"adm_code": adm}, {"photo": 1})
+    if not student or not str(student.get("photo") or "").startswith("mongodb:"):
+        return jsonify(success=False), 404
+    doc = photos.find_one({"_id": adm})
+    if not doc:
+        return jsonify(success=False), 404
+    return Response(bytes(doc["photo"]), mimetype="image/jpeg", headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
 # ---------------- PARENT ATTENDANCE API ----------------
