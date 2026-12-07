@@ -1,6 +1,9 @@
 
 import os
 from transport_schedule import transport_due
+from decimal import Decimal, ROUND_HALF_UP
+from flask import abort
+import secrets
 from datetime import datetime, timezone, timedelta, date
 from types import SimpleNamespace
 from flask import Response
@@ -13,6 +16,8 @@ from itsdangerous import URLSafeTimedSerializer
 from pymongo import ReturnDocument
 from werkzeug.security import check_password_hash
 
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+
 from db import (
     master_col, counters_collection,
     tran_collection as tran_col,
@@ -21,7 +26,7 @@ from db import (
 from parent_homework import homework_bp
 photos = master_col.database["students_photos"]
 
-load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+
 
 IST = timezone(timedelta(hours=5, minutes=30))
 MONTHS = "April May June July August September October November December January February March".split()
@@ -55,6 +60,9 @@ def school():
         "name": s.get("school_name", ""),
         "address": s.get("address", ""),
         "phone": s.get("phone", ""),
+        "email": s.get("email", ""),
+        "website": s.get("website", ""),
+        "whatsapp": s.get("whatsapp", ""),
         "logo": s.get("logo", "")
     }
 
@@ -92,9 +100,8 @@ def tx_months(t):
     if isinstance(md, dict) and md:
         return list(md)
 
-    m = t.get("month") or t.get("selected_month") or t.get(
-        "selected_months") or t.get("months")
-    return m if isinstance(m, list) else [m] if m else []
+    m = t.get("months") or t.get("selected_months") or t.get("month") or t.get("selected_month")
+    return m if isinstance(m, list) else [x.strip() for x in m.split(",") if x.strip()] if isinstance(m,str) else []
 
 
 def tx_paid(t, m=None):
@@ -271,6 +278,10 @@ def api_login():
         if not s.get("password_hash") or not check_password_hash(s["password_hash"], pwd):
             return jsonify(success=False, message="Incorrect Password"), 401
 
+        record = master_col.database.student_sessions.find_one({**session_scope(s), "academic_session": ACADEMIC_SESSION})
+        if not record:
+            return jsonify(success=False, message="2027-2028 student session not found"), 404
+        s = {**s, **{k: record[k] for k in ("class", "sec", "student_name") if k in record}}
         token = URLSafeTimedSerializer(
             app.secret_key,
             salt="parent-homework"
@@ -280,6 +291,7 @@ def api_login():
 
         return jsonify({
             "success": True,
+            "academic_session": ACADEMIC_SESSION,
             "token": token,
             "adm_code": adm,
             "student_name": s.get("student_name", ""),
@@ -289,7 +301,8 @@ def api_login():
             "photo": s.get("photo", ""),
             "school_name": sc.get("name", ""),
             "school_address": sc.get("address", ""),
-            "school_phone": sc.get("phone", "")
+            "school_phone": sc.get("phone", ""),
+            "school_email": sc.get("email", "")
         }), 200
 
     except Exception:
@@ -501,11 +514,6 @@ def parent_report_card_api():
 
 @app.route("/", methods=["GET", "POST"])
 def login():
-    adm = request.args.get("adm_code", "").strip().upper()
-
-    if adm and master_col.find_one({"adm_code": adm}):
-        session["admission_code"] = adm
-        return redirect(url_for("dashboard"))
 
     if request.method == "POST":
         adm = request.form.get("adm_code", "").strip().upper()
@@ -513,12 +521,90 @@ def login():
         s = master_col.find_one({"adm_code": adm})
 
         if s and s.get("password_hash") and check_password_hash(s["password_hash"], pwd):
+            session.clear()
             session["admission_code"] = adm
             return redirect(url_for("dashboard"))
 
         flash("Invalid login credentials", "error")
 
     return render_template("parent_login.html", school=school())
+
+
+
+# Session ledger: amounts in paise, identical to Admin Fee Entry.
+def cents(v):
+    n=Decimal(str(v or 0))
+    if not n.is_finite() or n<0 or n>100000000: raise ValueError("Invalid amount")
+    return int((n*100).quantize(Decimal("1"),rounding=ROUND_HALF_UP))
+def gross_rows(s):
+    rows={}
+    for m in MONTHS:
+        rows[m]={k:int((Decimal(cents(h["amount"]))*Decimal(str(h["month_percent"].get(m,0)))/100).quantize(Decimal("1"),rounding=ROUND_HALF_UP)) for k,h in s["fee_heads"].items()}
+    override=s.get("transport_monthly_due")
+    if override is not None:
+        for m in MONTHS:
+            rows[m]["transport_fee"]=cents(override[m])
+    return rows
+
+def ledger(s):
+    rows=gross_rows(s)
+    discount=cents(s.get("discount"))
+    gross=sum(sum(r.values()) for r in rows.values())
+    if discount>gross: raise ValueError("Discount exceeds gross fee")
+    # Allocate annual discount in chronological order, tuition first within each month.
+    for r in rows.values():
+        for k in sorted(r,key=lambda k:k!="tuition_fee"):
+            d=min(discount,r[k]);r[k]-=d;discount-=d
+    if sum(sum(r.values()) for r in rows.values())!=cents(s["total_fee"]): raise ValueError("Fee snapshot mismatch; review admission fee configuration")
+    rows={"Previous Pending":{"previous_pending":cents(s.get("previous_pending_fee"))}, **rows}
+    for t in s.get("fee_payments",[]):
+        if t.get("is_cancelled"): continue
+        for m,heads in t["allocation"].items():
+            for k,v in heads.items():
+                rows[m][k]-=v
+                if rows[m][k]<0: raise ValueError("Payment ledger mismatch")
+    return rows
+def selection_breakdown(rows, requested):
+    chosen=set(requested)
+    indices=[i for i,m in enumerate(MONTHS) if m in chosen]
+    earlier=set(MONTHS[:max(indices)])-chosen if indices else set()
+    selected=[m for m in rows if (m in chosen or m in earlier or (indices and m=="Previous Pending")) and sum(rows[m].values())>0]
+    parts={"session":0,"previous":0,"selected":0}
+    for m in selected:
+        key="session" if m=="Previous Pending" else "previous" if m in earlier else "selected"
+        parts[key]+=sum(rows[m].values())
+    return selected,parts
+
+
+def session_scope(student):
+    return {"adm_code": student["adm_code"], "school_id": student.get("school_id") or "SCHOOL001"}
+
+ACADEMIC_SESSION = "2027-2028"
+
+def session_view(student, record):
+    try:
+        rows = ledger(record)
+    except (ValueError, KeyError, ArithmeticError, TypeError):
+        app.logger.exception("Session ledger invalid")
+        return "Fee ledger unavailable. Please contact school.", 409
+    names = {k: h.get("name", k) for k,h in record["fee_heads"].items()}
+    names["previous_pending"] = "Previous Session Dues"
+    history = []
+    for t in reversed(record.get("fee_payments", [])):
+        if t.get("is_cancelled") or str(t.get("status", "")).lower() in ("cancelled", "canceled", "void", "reversed"):
+            continue
+        history.append(dict(receipt=t.get("receipt_no", ""), date=t.get("date"), months=", ".join(t.get("months", [])), paid=t.get("paid",0)/100, fine=t.get("late",0)/100))
+    session.setdefault("payment_csrf", secrets.token_urlsafe(32))
+    return render_template("session_dashboard.html", mobile_months=session.pop("mobile_months", []), payment_csrf=session["payment_csrf"], payment_enabled=bool(rz), student={**student, **{k:record[k] for k in ("class","sec","student_name") if k in record}}, school=school(), selected=ACADEMIC_SESSION, rows=rows, names=names, history=history, status=record.get("status",""), total=sum(sum(r.values()) for r in rows.values())/100)
+
+@app.route("/student-photo")
+def web_student_photo():
+    adm = session.get("admission_code")
+    if not adm: abort(401)
+    student = master_col.find_one({"adm_code":adm}) or {}
+    doc = photos.find_one({"_id":adm}) if str(student.get("photo") or "").startswith("mongodb:") else None
+    if not doc: abort(404)
+    return Response(bytes(doc["photo"]), mimetype="image/jpeg", headers={"Cache-Control":"private, no-store", "X-Content-Type-Options":"nosniff"})
 
 
 # ---------------- DASHBOARD ----------------
@@ -535,367 +621,94 @@ def dashboard():
         flash("Student record not found", "error")
         return redirect(url_for("login"))
 
-    attendance = list(attendance_collection.find({"adm_code": adm}))
-    present = sum(x.get("status") == "Present" for x in attendance)
-    absent = sum(x.get("status") == "Absent" for x in attendance)
-    leave = sum(x.get("status") == "Leave" for x in attendance)
-
-    at = present + absent + leave
-    ap = round(present * 100 / at, 1) if at else 0
-
-    requested = request.args.get("month")
-    selected = requested if requested in MONTHS and not paid_status(
-        s, adm, requested) else first_due_month(s, adm)
-
-    current_fee = fee(s, selected)
-    current_paid = month_paid(adm, selected)
-    current_balance = balance(s, adm, selected)
-    current_late_fee = month_late_fee(s, adm, selected)
-    current_total_due = round(current_balance + current_late_fee, 2)
-
-    i = MONTHS.index(selected)
-    previous_balance = round(sum(
-        balance(s, adm, m) + month_late_fee(s, adm, m)
-        for m in MONTHS[:i]
-    ), 2)
-
-    student_balance = outstanding(s, adm)
-    late_fees = {m: month_late_fee(s, adm, m) for m in MONTHS}
-    month_options = [
-        {
-            "month": m,
-            "fee_balance": balance(s, adm, m),
-            "late_fee": month_late_fee(s, adm, m),
-            "total": round(balance(s, adm, m) + month_late_fee(s, adm, m), 2)
-        }
-        for m in MONTHS
-        if balance(s, adm, m) + month_late_fee(s, adm, m) > 0
-    ]
-
-    return render_template(
-        "parent_dashboard.html",
-        student=SimpleNamespace(**s),
-        total=round(previous_balance + current_total_due, 2),
-        current_fee=current_fee,
-        current_paid=current_paid,
-        current_balance=current_balance,
-        current_late_fee=current_late_fee,
-        current_total_due=current_total_due,
-        previous_balance=previous_balance,
-        balance=student_balance,
-        outstanding=student_balance,
-        auto_paid=current_paid,
-        history=history(adm),
-        paid_months=[m for m in MONTHS if paid_status(s, adm, m)],
-        month_balances={m: balance(s, adm, m) for m in MONTHS},
-        month_late_fees=late_fees,
-        month_options=month_options,
-        months=MONTHS,
-        selected_month=selected,
-        razorpay_key_id=KEY,
-        photo=s.get("photo", ""),
-        school=school(),
-        present=present,
-        absent=absent,
-        leave=leave,
-        attendance_total=at,
-        attendance_percent=ap,
-        late_fee_per_day=LATE_FEE_PER_DAY,
-        late_fee_due_day=DUE_DAY
-    )
+    record = master_col.database.student_sessions.find_one({**session_scope(s), "academic_session": ACADEMIC_SESSION})
+    if not record:
+        return "2027-2028 student session not found. Please contact school.", 404
+    session["fee_session"] = ACADEMIC_SESSION
+    return session_view(s, record)
 
 
-# ---------------- RAZORPAY ORDER ----------------
+def payment_context():
+    adm = session.get("admission_code")
+    student = master_col.find_one({"adm_code": adm}) if adm else None
+    if not student: abort(401)
+    if not secrets.compare_digest(session.get("payment_csrf", "!"), request.headers.get("X-CSRF-Token", "")): abort(403)
+    scope = {**session_scope(student), "academic_session": ACADEMIC_SESSION}
+    return scope, master_col.database.student_sessions.find_one(scope)
+
+def payment_quote(record, months):
+    if not isinstance(months, list) or not months or any(m not in MONTHS for m in months): raise ValueError("Select valid months")
+    rows = ledger(record)
+    selected, parts = selection_breakdown(rows, months)
+    allocation = {m: {k:v for k,v in rows[m].items() if v} for m in selected}
+    due = sum(parts.values())
+    late = sum(max(0, (datetime.now(IST).date()-date(2027+(MONTHS.index(m)>=9),(MONTHS.index(m)+3)%12+1,10)).days)*500 for m in selected if m in MONTHS)
+    if due <= 0: raise ValueError("No outstanding fee")
+    return rows, selected, parts, allocation, due, late
 
 @app.route("/create_order", methods=["POST"])
 def create_order():
-    if not rz:
-        return jsonify(error="Razorpay keys are not configured."), 503
-
-    adm = request.form.get("admission_code", "").strip().upper()
-    if session.get("admission_code") != adm:
-        return jsonify(error="Please login again to continue."), 401
-
-    raw_months = request.form.get("months", "").strip()
-    selected_months = [m.strip() for m in raw_months.split(",") if m.strip()]
-    if not selected_months:
-        single = request.form.get("month") or request.form.get(
-            "selected_month") or ""
-        selected_months = [single] if single else []
-
-    if (not selected_months or any(m not in MONTHS for m in selected_months)
-            or len(selected_months) != len(set(selected_months))):
-        return jsonify(error="Please select valid fee months."), 400
-
-    selected_months.sort(key=MONTHS.index)
-    student = master_col.find_one({"adm_code": adm})
-    if not student:
-        return jsonify(error="Student not found"), 404
-
-    max_amount = round(sum(
-        balance(student, adm, m) + month_late_fee(student, adm, m)
-        for m in selected_months
-    ), 2)
-    amount = money(request.form.get("paid"))
-
-    if max_amount <= 0 or abs(amount - max_amount) > 0.01:
-        return jsonify(error=f"Selected months payable amount is ₹{max_amount:.2f}. Please refresh and try again."), 400
-
+    scope, record = payment_context()
+    if not rz: return jsonify(error="Razorpay not configured"), 503
+    if not record: return jsonify(error="Student session missing"), 404
     try:
-        order = rz.order.create({
-            "amount": int(round(max_amount * 100)),
-            "currency": "INR",
-            "payment_capture": "1",
-            "notes": {"admission_code": adm, "months": ",".join(selected_months)}
-        })
-        return jsonify(
-            order_id=order["id"],
-            admission_code=adm,
-            months=selected_months,
-            amount=int(round(max_amount * 100))
-        )
-    except Exception as e:
-        app.logger.exception("Razorpay order creation failed")
-        return jsonify(error=str(e)), 500
-
-
-# ---------------- RAZORPAY PAYMENT VERIFY ----------------
+        rows, selected, parts, allocation, due, late = payment_quote(record, (request.get_json(silent=True) or {}).get("months"))
+        order = rz.order.create({"amount":due+late,"currency":"INR","receipt":secrets.token_hex(16),"notes":{"adm_code":scope["adm_code"],"school_id":scope["school_id"],"academic_session":ACADEMIC_SESSION}})
+        master_col.database.parent_payment_orders.insert_one({"_id":order["id"], **scope,"student_id":record["_id"],"months":selected,"parts":parts,"allocation":allocation,"due":due,"late":late,"amount":due+late,"status":"created","created_at":datetime.now(timezone.utc)})
+        return jsonify(order_id=order["id"],key=KEY,amount=due+late,parts=parts,late=late)
+    except Exception:
+        app.logger.exception("Order creation failed")
+        return jsonify(error="Unable to create payment order. Reload and try again."), 409
 
 @app.route("/verify_payment", methods=["POST"])
 def verify_payment():
+    scope, record = payment_context()
+    if not rz or not record: return jsonify(error="Payment unavailable"), 503
+    data=request.get_json(silent=True) or {}
+    orders=master_col.database.parent_payment_orders
+    col=master_col.database.student_sessions
+    order=orders.find_one({"_id":data.get("razorpay_order_id"),**scope,"student_id":record["_id"]})
+    if not order: return jsonify(error="Unknown order"),404
+    pid=data.get("razorpay_payment_id", "")
     try:
-        if not rz:
-            return jsonify(status="error", message="Razorpay keys are not configured."), 503
-
-        d = request.get_json() or {}
-
-        rz.utility.verify_payment_signature({
-            "razorpay_order_id": d["order_id"],
-            "razorpay_payment_id": d["payment_id"],
-            "razorpay_signature": d["signature"]
-        })
-
-        payment = rz.payment.fetch(d["payment_id"])
-        order_info = rz.order.fetch(d["order_id"])
-
-        if payment.get("status") != "captured":
-            return jsonify(status="failed")
-
-        order_notes = order_info.get("notes", {}) or {}
-        adm = str(d.get("admission_code", "")).strip().upper()
-        if session.get("admission_code") != adm:
-            return jsonify(status="error", message="Please login again to continue."), 401
-
-        selected_months = d.get("months") or (
-            [d.get("month")] if d.get("month") else [])
-        if not isinstance(selected_months, list):
-            return jsonify(status="error", message="Invalid selected months"), 400
-        selected_months = [str(m).strip() for m in selected_months]
-        if (not selected_months or any(m not in MONTHS for m in selected_months)
-                or len(selected_months) != len(set(selected_months))):
-            return jsonify(status="error", message="Invalid selected months"), 400
-        selected_months.sort(key=MONTHS.index)
-        month_selected = selected_months[-1]
-        if (str(order_notes.get("admission_code", "")).upper() != adm
-                or order_notes.get("months", "") != ",".join(selected_months)):
-            return jsonify(status="error", message="Order details do not match selected months."), 400
-        student = master_col.find_one({"adm_code": adm})
-
-        if not student:
-            return jsonify(status="error", message="Student not found"), 404
-
-        collected_total = money(d.get("paid"))
-
-        if int(round(collected_total * 100)) != int(payment.get("amount", 0)):
-            return jsonify(status="error", message="Payment amount mismatch"), 400
-
-        max_payable = round(sum(
-            balance(student, adm, m) + month_late_fee(student, adm, m)
-            for m in selected_months
-        ), 2)
-
-        if collected_total <= 0 or abs(collected_total - max_payable) > 0.01:
-            return jsonify(
-                status="error",
-                message=f"Selected months payable amount is ₹{max_payable:.2f}. Please refresh and try again."
-            ), 400
-
-        remaining = collected_total
-        details = {}
-        receipt_head_totals = {k: 0.0 for k in HEADS}
-
-        for month in selected_months:
-            base_due = balance(student, adm, month)
-            fine_due = month_late_fee(student, adm, month)
-
-            if base_due <= 0 and fine_due <= 0:
-                continue
-
-            fee_paid = round(min(remaining, base_due), 2)
-            remaining = round(remaining - fee_paid, 2)
-
-            month_heads_data = monthly_heads(student, month)
-            previous_heads_paid = month_head_paid(adm, month)
-            head_details = {}
-
-            for key in HEADS:
-                head_total = money(month_heads_data.get(key, 0))
-                already_paid = money(previous_heads_paid.get(key, 0))
-                head_balance = max(head_total - already_paid, 0)
-
-                head_details[key] = {
-                    "total": head_total,
-                    "paid_before": already_paid,
-                    "paid": 0.0,
-                    "balance": head_balance
-                }
-
-            head_remaining = fee_paid
-
-            for key in HEADS:
-                head_balance = head_details[key]["balance"]
-                head_paid_now = round(min(head_remaining, head_balance), 2)
-
-                head_details[key]["paid"] = head_paid_now
-                head_details[key]["balance"] = round(
-                    head_balance - head_paid_now, 2)
-
-                receipt_head_totals[key] += head_paid_now
-                head_remaining = round(head_remaining - head_paid_now, 2)
-
-            fine_paid = round(min(remaining, fine_due), 2)
-            remaining = round(remaining - fine_paid, 2)
-
-            fine_already_paid = month_late_fee_paid(adm, month)
-            fine_assessed_before = month_late_fee_assessed(adm, month)
-            fine_assessed_total = round(
-                max(fine_assessed_before, fine_already_paid + fine_due), 2)
-
-            details[month] = {
-                "total": fee(student, month),
-                "already_paid": round(fee(student, month) - base_due, 2),
-                "paid": fee_paid,
-                "balance": round(base_due - fee_paid, 2),
-                "heads": head_details,
-                "late_fee_assessed": fine_assessed_total,
-                "late_fee_paid": fine_paid,
-                "late_fee": fine_due,
-                "late_fee_balance": round(fine_due - fine_paid, 2)
-            }
-
-            if remaining <= 0:
-                break
-
-        if remaining > 0.01:
-            return jsonify(status="error", message="Unable to allocate full payment"), 400
-
-        if not details:
-            return jsonify(status="error", message="No outstanding fee found"), 400
-
-        receipt_no = receipt()
-        fee_paid_total = round(sum(x["paid"] for x in details.values()), 2)
-        fine_paid_total = round(sum(x["late_fee_paid"]
-                                for x in details.values()), 2)
-
-        old_balance = money(student.get(
-            "balance_fee", student.get("total_fee", 0)))
-        new_balance = max(old_balance - fee_paid_total, 0)
-
-        fee_balance_after = round(sum(x["balance"]
-                                  for x in details.values()), 2)
-        fine_balance_after = round(
-            sum(x["late_fee_balance"] for x in details.values()), 2)
-
-        transaction = {
-            "receipt_no": receipt_no,
-            "adm_code": adm,
-            "student_name": student.get("student_name", ""),
-            "class": student.get("class", ""),
-            "section": student.get("sec", student.get("section", "")),
-            "father_name": student.get("father_name", ""),
-            "photo": student.get("photo", ""),
-            "months": list(details),
-            "month": month_selected,
-            "selected_month": month_selected,
-            "month_details": details,
-            "head_totals": {k: round(v, 2) for k, v in receipt_head_totals.items()},
-            "paid_head_totals": {k: round(v, 2) for k, v in receipt_head_totals.items()},
-            "month_total": round(sum(x["total"] for x in details.values()), 2),
-            "amount_paid": fee_paid_total,
-            "paid_amount": fee_paid_total,
-            "paid": fee_paid_total,
-            "fee_paid": fee_paid_total,
-            "balance_amount": fee_balance_after,
-            "balance": fee_balance_after,
-            "student_balance": new_balance,
-            "late_fee": fine_paid_total,
-            "late_fee_paid": fine_paid_total,
-            "auto_late_fee": fine_paid_total,
-            "late_fee_balance": fine_balance_after,
-            "total_collected": collected_total,
-            "payment_total": collected_total,
-            "is_balance_payment": True,
-            "payment_type": "Online Payment",
-            "payment_id": d["payment_id"],
-            "order_id": d["order_id"],
-            "payment_mode": "Online",
-            "remark": d.get("remarks", ""),
-            "date": datetime.now(IST).replace(tzinfo=None)
-        }
-
-        tran_col.insert_one(transaction)
-
-        # Save status only in fields such as april_status, may_status.
-        # Do not create separate April/May fields or month-wise paid amounts.
-        month_master_updates = {}
-        remove_old_month_fields = {}
-        for month in details:
-            total_month_fee = money(fee(student, month))
-            paid_for_month = money(month_paid(adm, month))
-
-            if paid_for_month >= total_month_fee - 0.01:
-                month_status = "Paid"
-            elif paid_for_month > 0:
-                month_status = "Partial"
-            else:
-                month_status = "Unpaid"
-
-            month_master_updates[f"{month.lower()}_status"] = month_status
-            remove_old_month_fields[month] = ""
-
-        master_update = {
-            "$inc": {"paid_fee": fee_paid_total},
-            "$set": {
-                "balance_fee": new_balance,
-                **month_master_updates
-            }
-        }
-        if remove_old_month_fields:
-            master_update["$unset"] = remove_old_month_fields
-
-        master_col.update_one({"adm_code": adm}, master_update)
-
-        return jsonify(
-            status="success",
-            receipt_no=receipt_no,
-            paid=fee_paid_total,
-            fee_paid=fee_paid_total,
-            late_fee_paid=fine_paid_total,
-            total_collected=collected_total,
-            balance=fee_balance_after,
-            months=list(details)
-        )
-
-    except Exception as e:
+        rz.utility.verify_payment_signature({"razorpay_order_id":order["_id"],"razorpay_payment_id":pid,"razorpay_signature":data.get("razorpay_signature", "")})
+        payment=rz.payment.fetch(pid)
+        if payment.get("order_id")!=order["_id"] or payment.get("amount")!=order["amount"] or payment.get("currency")!="INR" or payment.get("status")!="captured":
+            return jsonify(error="Payment not confirmed as captured. Contact school before retrying."),409
+    except Exception:
         app.logger.exception("Payment verification failed")
-        return jsonify(status="error", message=str(e)), 400
-
+        return jsonify(error="Unable to verify payment. Contact school with payment reference."),400
+    token="razorpay:"+order["_id"]
+    orders.update_one({"_id":order["_id"]},{"$set":{"payment_id":pid}})
+    try:
+        for attempt in range(4):
+            record=col.find_one({**scope,"_id":order["student_id"]})
+            for t in record.get("fee_payments",[]):
+                if t.get("token")==token:
+                    orders.update_one({"_id":order["_id"]},{"$set":{"status":"posted","receipt_no":t["receipt_no"]}})
+                    return jsonify(status="success",receipt_no=t["receipt_no"])
+            rows=ledger(record)
+            if any(rows.get(m,{}).get(k,0)<v for m,heads in order["allocation"].items() for k,v in heads.items()): break
+            heads={}
+            for values in order["allocation"].values():
+                for k,v in values.items(): heads[k]=heads.get(k,0)+v
+            t={"token":token,"receipt_no":receipt(),"adm_code":scope["adm_code"],"student_name":record["student_name"],"class":record["class"],"section":record["sec"],"months":order["months"],"due_breakdown":order["parts"],"payment_details":{"payment_reference":pid,"razorpay_order_id":order["_id"]},"allocation":order["allocation"],"heads":heads,"labels":{**{k:h.get("name",k) for k,h in record["fee_heads"].items()},"previous_pending":"Previous Session Dues"},"paid":order["due"],"late":order["late"],"due":order["due"],"date":datetime.now(IST).replace(tzinfo=None),"mode":"Online","remark":"Parent Razorpay payment","collected_by":"Parent Portal","is_cancelled":False}
+            newbal=sum(sum(r.values()) for r in rows.values())-order["due"]
+            filt={**scope,"_id":record["_id"],"fee_payments.token":{"$ne":token},"fee_version":record["fee_version"] if "fee_version" in record else {"$exists":False}}
+            res=col.update_one(filt,{"$push":{"fee_payments":t},"$inc":{"fee_version":1},"$set":{"balance_fee":newbal/100,"paid_fee":(cents(record["total_fee"])+cents(record.get("previous_pending_fee"))-newbal)/100}})
+            if res.modified_count:
+                orders.update_one({"_id":order["_id"]},{"$set":{"status":"posted","receipt_no":t["receipt_no"]}})
+                return jsonify(status="success",receipt_no=t["receipt_no"])
+    except Exception:
+        app.logger.exception("Captured payment posting failed")
+    orders.update_one({"_id":order["_id"],"status":{"$ne":"posted"}},{"$set":{"status":"needs_review"}})
+    return jsonify(error="Payment captured but ledger needs review. Do not pay again. Contact school: "+pid),409
 
 # ---------------- LOGOUT ----------------
 
 @app.route("/logout")
 def logout():
-    session.pop("admission_code", None)
+    session.clear()
     flash("You have been logged out.", "success")
     return redirect(url_for("login"))
 
@@ -903,5 +716,103 @@ def logout():
 from school_communication import communication_bp
 app.register_blueprint(communication_bp)
 
+# Phase 15.1: authenticated, read-only mobile fee APIs.
+def mobile_fee_context():
+    auth = request.headers.get('Authorization', '')
+    if not auth.startswith('Bearer '):
+        return None, (jsonify(success=False, message='Login required'), 401)
+    try:
+        data = URLSafeTimedSerializer(app.secret_key, salt='parent-homework').loads(auth[7:].strip(), max_age=30*24*60*60)
+        adm = data['adm_code']
+    except Exception:
+        return None, (jsonify(success=False, message='Invalid or expired token'), 401)
+    student = master_col.find_one({'adm_code': adm})
+    if not student:
+        return None, (jsonify(success=False, message='Student not found'), 404)
+    record = master_col.database.student_sessions.find_one({**session_scope(student), 'academic_session': ACADEMIC_SESSION})
+    if not record:
+        return None, (jsonify(success=False, message='Student session not found'), 404)
+    return record, None
+
+@app.route('/api/parent/fees', methods=['GET'])
+def mobile_fees():
+    record, error = mobile_fee_context()
+    if error is not None: return error
+    try:
+        rows = ledger(record)
+        names = {k:h.get('name', k) for k,h in record['fee_heads'].items()}
+        names['previous_pending'] = 'Previous Session Dues'
+        return jsonify(success=True, academic_session=ACADEMIC_SESSION, currency='INR', amount_unit='paise', student={'adm_code':record['adm_code'], 'student_name':record.get('student_name',''), 'class':record.get('class',''), 'section':record.get('sec','')}, heads=names, periods=[{'month':m,'heads':r,'outstanding':sum(r.values()),'selectable':m in MONTHS and sum(r.values())>0} for m,r in rows.items()], total_fee=cents(record['total_fee']), previous_pending=cents(record.get('previous_pending_fee')), outstanding=sum(sum(r.values()) for r in rows.values()), payment_enabled=bool(rz))
+    except Exception:
+        app.logger.exception('Mobile fee ledger failed')
+        return jsonify(success=False, message='Fee ledger unavailable'), 409
+
+@app.route('/api/parent/fee-quote', methods=['POST'])
+def mobile_fee_quote():
+    record, error = mobile_fee_context()
+    if error is not None: return error
+    try:
+        _, selected, parts, _, due, late = payment_quote(record, (request.get_json(silent=True) or {}).get('months'))
+        return jsonify(success=True, amount_unit='paise', months=selected, parts=parts, due=due, late=late, amount=due+late)
+    except Exception:
+        return jsonify(success=False, message='Unable to quote selected months'), 409
+
+@app.route('/api/parent/fee-history', methods=['GET'])
+def mobile_fee_history():
+    record, error = mobile_fee_context()
+    if error is not None: return error
+    result = []
+    for t in reversed(record.get('fee_payments', [])):
+        if t.get('is_cancelled') or str(t.get('status','')).lower() in ('cancelled','canceled','void','reversed'): continue
+        paid, late = t.get('paid',0), t.get('late',0)
+        result.append({'receipt_no':t.get('receipt_no',''), 'date':str(t.get('date','')), 'months':t.get('months',[]), 'paid':paid, 'late':late, 'total':paid+late, 'mode':t.get('mode','')})
+    return jsonify(success=True, academic_session=ACADEMIC_SESSION, amount_unit='paise', transactions=result)
+
+
+# Phase 15.3: single-use mobile checkout handoff.
+import hashlib
+from flask import make_response
+
+@app.post('/api/parent/mobile-checkout')
+def mobile_checkout():
+    record, error = mobile_fee_context()
+    if error is not None: return error
+    if not rz: return jsonify(success=False, message='Payment unavailable'), 503
+    months = (request.get_json(silent=True) or {}).get('months')
+    try:
+        payment_quote(record, months)
+    except Exception:
+        return jsonify(success=False, message='Unable to quote selected months'), 409
+    ticket = secrets.token_urlsafe(32)
+    master_col.database.mobile_checkout_tickets.insert_one({
+        '_id': hashlib.sha256(ticket.encode()).hexdigest(),
+        'adm_code': record['adm_code'], 'school_id': record['school_id'],
+        'months': months, 'expires_at': datetime.now(timezone.utc)+timedelta(minutes=3)})
+    return jsonify(success=True, ticket=ticket)
+
+@app.route('/mobile-checkout', methods=['GET','POST'])
+def mobile_checkout_page():
+    if request.method == 'GET':
+        response = make_response(render_template('mobile_checkout.html'))
+    else:
+        ticket = request.form.get('ticket','')
+        if not ticket or len(ticket)>128: abort(400)
+        item = master_col.database.mobile_checkout_tickets.find_one_and_delete({
+            '_id': hashlib.sha256(ticket.encode()).hexdigest(),
+            'expires_at': {'$gt':datetime.now(timezone.utc)}})
+        if not item: return 'Checkout link expired or already used. Return to app.', 403
+        student = master_col.find_one({'adm_code':item['adm_code']})
+        if not student or session_scope(student)['school_id'] != item['school_id']: abort(403)
+        record = master_col.database.student_sessions.find_one({**session_scope(student),'academic_session':ACADEMIC_SESSION})
+        if not record: abort(404)
+        session.clear()
+        session['admission_code'] = item['adm_code']
+        session['mobile_months'] = item['months']
+        response = make_response(redirect(url_for('dashboard'), code=303))
+    response.headers['Cache-Control']='no-store'
+    response.headers['Referrer-Policy']='no-referrer'
+    return response
+
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host="0.0.0.0", port=5000, debug=False)

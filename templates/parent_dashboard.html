@@ -367,12 +367,13 @@
       {% if school.phone %}<p>📞 {{ school.phone }}</p>{% endif %}
     </div>
 
+    <div class="card"><form method="get"><label>Academic Session <select name="academic_session" onchange="this.form.submit()">{% for y in choices %}<option {% if y==selected_session %}selected{% endif %}>{{y}}</option>{% endfor %}</select></label></form><a href="{{url_for('logout')}}">Logout</a></div>
     <!-- STUDENT DETAILS -->
     <div class="card">
       <h2>👨‍🎓 Student Details</h2>
       <div class="student">
         {% if photo %}
-        <img src="{{ url_for('static',filename='uploads/' ~ photo) }}" class="photo" alt="Student Photo"
+        <img src="{{ url_for('web_student_photo') if photo.startswith('mongodb:') else url_for('static',filename='uploads/' ~ photo) }}" class="photo" alt="Student Photo"
           onerror="this.style.display='none';">
         {% else %}
         <div class="no-photo">No Photo</div>
@@ -458,8 +459,9 @@
           <tbody>
             {% for h in history %}
             {% set fine = h.late_fee|default(h.auto_late_fee|default(0),true)|float %}
-            {% set total_paid = h.amount_paid|default(h.paid|default(0),true)|float %}
-            {% set fee_paid = h.fee_paid|default(total_paid-fine,true)|float %}
+            {% set fee_paid = h.fee_paid|default(h.paid_amount|default(h.paid|default(0)))|float %}
+            {% set total_paid = fee_paid + fine %}
+            
             {% set ns = namespace(balance=0) %}
 
             {% if h.month_details is defined and h.month_details %}
