@@ -16,18 +16,7 @@ def clean(value, limit):
 from db import master_col
 communication_bp = Blueprint('parent_communication', __name__)
 
-def identity():
-    auth = request.headers.get('Authorization', '')
-    if not auth.startswith('Bearer '):
-        return None
-    try:
-        data = URLSafeTimedSerializer(current_app.secret_key, salt='parent-homework').loads(auth[7:], max_age=30*86400)
-        adm = data.get('adm_code')
-        if not isinstance(adm, str) or not adm:
-            return None
-        return master_col.find_one({'adm_code': adm})
-    except Exception:
-        return None
+from parent_identity import active_parent as identity
 
 @communication_bp.route('/api/parent/communication/<kind>', methods=['GET', 'POST'])
 def communication(kind):
@@ -35,9 +24,9 @@ def communication(kind):
     if student is None:
         return jsonify(success=False, message='Please login again'), 401
     db = master_col.database
-    scope = {'school_id': school_id(student)}
+    scope = {'school_id': school_id(student), 'academic_session': student['academic_session']}
     if kind in ('notice', 'circular') and request.method == 'GET':
-        query = dict(scope, kind=kind, active=True, **{'$or': [{'class': ''}, {'class': str(student.get('class') or student.get('class_id') or '')}]})
+        query = dict(scope, kind=kind, active=True, **{'$or': [{'class': ''}, {'class': 'all'}, {'class': 'All'}, {'class': str(student.get('class') or student.get('class_id') or '')}]})
         rows = list(db['school_announcements'].find(query, {'_id':0,'title':1,'body':1,'created':1}).sort('created', -1).limit(200))
     elif kind == 'chat':
         query = dict(scope, student_id=str(student['_id']))

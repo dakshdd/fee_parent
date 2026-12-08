@@ -9,38 +9,7 @@ TOKEN_SALT = "parent-homework"
 TOKEN_MAX_AGE = 30 * 24 * 60 * 60
 
 
-def verify_parent():
-    auth = request.headers.get("Authorization", "").strip()
-
-    if not auth.startswith("Bearer "):
-        return None
-
-    token = auth.split(" ", 1)[1].strip()
-
-    if not token:
-        return None
-
-    try:
-        serializer = URLSafeTimedSerializer(
-            current_app.secret_key,
-            salt=TOKEN_SALT
-        )
-
-        data = serializer.loads(token, max_age=TOKEN_MAX_AGE)
-
-        if not isinstance(data, dict):
-            return None
-
-        adm = str(data.get("adm_code", "")).strip().upper()
-
-        if not adm:
-            return None
-
-        return master_col.find_one({"adm_code": adm})
-
-    except (BadSignature, SignatureExpired):
-        return None
-
+from parent_identity import active_parent as verify_parent
 
 @homework_bp.route("/api/parent/homework", methods=["GET"])
 def parent_homework():
@@ -71,6 +40,8 @@ def parent_homework():
             ), 404
 
         query = {
+            "school_id": student["school_id"],
+            "academic_session": student["academic_session"],
             "class": student_class,
             "$or": [
                 {"section": section},
