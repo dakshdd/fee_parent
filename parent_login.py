@@ -664,6 +664,9 @@ def payment_quote(record, months):
 @app.route("/create_order", methods=["POST"])
 def create_order():
     scope, record = payment_context()
+    return create_order_core(scope, record)
+
+def create_order_core(scope, record):
     order_scope = {k: v for k, v in scope.items() if k != "status"}
     if not rz: return jsonify(error="Razorpay not configured"), 503
     if not record: return jsonify(error="Student session missing"), 404
@@ -672,6 +675,10 @@ def create_order():
         orders = master_col.database.parent_payment_orders
         if orders.find_one({**order_scope,"student_id":record["_id"],"status":"needs_review"}):
             return jsonify(error="Previous payment needs review. Contact school before paying again."),409
+        for pending in orders.find({**order_scope,"student_id":record["_id"],"status":"created"}):
+            remote = rz.order.fetch(pending["_id"])
+            if remote.get("status") != "created" or remote.get("attempts", 0) != 0:
+                return jsonify(error="Earlier payment attempt needs review. Contact school before paying again."),409
         existing = orders.find_one({**order_scope,"student_id":record["_id"],"status":"created","amount":due+late,"allocation":allocation,"parts":parts,"created_at":{"$gt":datetime.now(timezone.utc)-timedelta(minutes=15)}},sort=[("created_at",-1)])
         if existing:
             remote = rz.order.fetch(existing["_id"])
@@ -688,6 +695,9 @@ def create_order():
 @app.route("/verify_payment", methods=["POST"])
 def verify_payment():
     scope, record = payment_context()
+    return verify_payment_core(scope, record)
+
+def verify_payment_core(scope, record):
     order_scope = {k: v for k, v in scope.items() if k != "status"}
     if not rz or not record: return jsonify(error="Payment unavailable"), 503
     data=request.get_json(silent=True) or {}
@@ -858,6 +868,34 @@ def mobile_checkout_page():
     response.headers['Referrer-Policy']='no-referrer'
     return response
 
+
+
+@app.post('/api/parent/native-order')
+def native_order():
+    record, error = mobile_fee_context()
+    if error is not None: return error
+    body = request.get_json(silent=True) or {}
+    if body.get('academic_session') != record['academic_session']:
+        return jsonify(success=False,message='Session changed. Refresh fees.'),409
+    try:
+        _, _, _, _, due, late = payment_quote(record, body.get('months'))
+        if body.get('amount') != due+late:
+            return jsonify(success=False,message='Fee amount changed. Refresh fees.'),409
+    except Exception:
+        return jsonify(success=False,message='Unable to quote fees'),409
+    scope = {**session_scope(record),'academic_session':record['academic_session'],'status':'Active'}
+    response = app.make_response(create_order_core(scope,record))
+    result = response.get_json() or {}
+    return jsonify(**result,success=response.status_code==200,message=result.get('error','')),response.status_code
+
+@app.post('/api/parent/native-verify')
+def native_verify():
+    record,error = mobile_fee_context()
+    if error is not None: return error
+    scope = {**session_scope(record),'academic_session':record['academic_session'],'status':'Active'}
+    response = app.make_response(verify_payment_core(scope,record))
+    result = response.get_json() or {}
+    return jsonify(**result,success=result.get('status')=='success',message=result.get('error','')),response.status_code
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=False)
