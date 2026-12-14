@@ -5,3 +5,4 @@ werkzeug
 gunicorn
 python-dotenv
 razorpay
+qrcode[pil]>=7.4,<9

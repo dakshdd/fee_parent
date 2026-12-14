@@ -609,7 +609,7 @@ def session_view(student, record):
             continue
         history.append(dict(receipt=t.get("receipt_no", ""), date=t.get("date"), months=", ".join(t.get("months", [])), paid=t.get("paid",0)/100, fine=t.get("late",0)/100))
     session.setdefault("payment_csrf", secrets.token_urlsafe(32))
-    return render_template("session_dashboard.html", mobile_months=session.pop("mobile_months", []), payment_csrf=session["payment_csrf"], payment_enabled=bool(rz), student={**student, **{k:record[k] for k in ("class","sec","student_name") if k in record}}, school=school(), selected=record["academic_session"], rows=rows, names=names, history=history, status=record.get("status",""), total=sum(sum(r.values()) for r in rows.values())/100)
+    return render_template("session_dashboard.html", mobile_months=session.pop("mobile_months", []), payment_csrf=session["payment_csrf"], payment_enabled=bool(rz), upi_enabled=bool(upi_config(record)), student={**student, **{k:record[k] for k in ("class","sec","student_name") if k in record}}, school=school(), selected=record["academic_session"], rows=rows, names=names, history=history, status=record.get("status",""), total=sum(sum(r.values()) for r in rows.values())/100)
 
 @app.route("/student-photo")
 def web_student_photo():
@@ -787,7 +787,7 @@ def mobile_fees():
         rows = ledger(record)
         names = {k:h.get('name', k) for k,h in record['fee_heads'].items()}
         names['previous_pending'] = 'Previous Session Dues'
-        return jsonify(success=True, academic_session=record["academic_session"], currency='INR', amount_unit='paise', student={'adm_code':record['adm_code'], 'student_name':record.get('student_name',''), 'class':record.get('class',''), 'section':record.get('sec','')}, heads=names, periods=[{'month':m,'heads':r,'outstanding':sum(r.values()),'selectable':m in MONTHS and sum(r.values())>0} for m,r in rows.items()], total_fee=cents(record['total_fee']), previous_pending=cents(record.get('previous_pending_fee')), outstanding=sum(sum(r.values()) for r in rows.values()), payment_enabled=bool(rz))
+        return jsonify(success=True, academic_session=record["academic_session"], currency='INR', amount_unit='paise', student={'adm_code':record['adm_code'], 'student_name':record.get('student_name',''), 'class':record.get('class',''), 'section':record.get('sec','')}, heads=names, periods=[{'month':m,'heads':r,'outstanding':sum(r.values()),'selectable':m in MONTHS and sum(r.values())>0} for m,r in rows.items()], total_fee=cents(record['total_fee']), previous_pending=cents(record.get('previous_pending_fee')), outstanding=sum(sum(r.values()) for r in rows.values()), payment_enabled=bool(rz), upi_enabled=bool(upi_config(record)))
     except Exception:
         app.logger.exception('Mobile fee ledger failed')
         return jsonify(success=False, message='Fee ledger unavailable'), 409
@@ -896,6 +896,59 @@ def native_verify():
     response = app.make_response(verify_payment_core(scope,record))
     result = response.get_json() or {}
     return jsonify(**result,success=result.get('status')=='success',message=result.get('error','')),response.status_code
+
+
+# Direct UPI: independent of Razorpay checkout.
+import re, io, base64
+from urllib.parse import urlencode
+import qrcode
+
+def upi_config(record):
+    s = get_school(record['school_id']) or {}
+    vpa = str(s.get('upi_id','')).strip()
+    if s.get('direct_upi_enabled') is True and re.fullmatch(r'[A-Za-z0-9._-]+@[A-Za-z0-9.-]+',vpa):
+        return vpa, str(s.get('upi_name') or s.get('school_name') or 'School')
+    return None
+
+def direct_upi(record, data):
+    config = upi_config(record)
+    if not config: return jsonify(success=False,error='Direct UPI disabled',message='Direct UPI disabled'),403
+    orders=master_col.database.direct_upi_requests
+    key={k:record[k] for k in ('school_id','academic_session','adm_code')}
+    try:
+        if data.get('action')=='submit':
+            utr=str(data.get('utr','')).strip()
+            if not re.fullmatch(r'[0-9]{12}',utr): raise ValueError('Enter 12 digit UPI reference')
+            item=orders.find_one({'_id':data.get('id'),**key,'status':'quoted'})
+            if not item: raise ValueError('Request unavailable; contact school if paid')
+            # Unique reference reservation across all students, retained even after rejection.
+            master_col.database.direct_upi_references.insert_one({'_id':key['school_id']+':'+utr,'request_id':item['_id']})
+            orders.update_one({'_id':item['_id'],'status':'quoted'},{'$set':{'utr':utr,'status':'pending','submitted_at':datetime.now(timezone.utc)}})
+            return jsonify(success=True,message='Submitted for bank verification. Do not pay again.')
+        if orders.find_one({**key,'status':{'$in':['pending','needs_review']}}): raise ValueError('Payment awaiting verification. Do not pay again.')
+        _,months,parts,allocation,due,late=payment_quote(record,data.get('months'))
+        oid=secrets.token_hex(16)
+        uri='upi://pay?'+urlencode({'pa':config[0],'pn':config[1],'am':f'{(due+late)/100:.2f}','cu':'INR','tn':oid})
+        buf=io.BytesIO(); qrcode.make(uri).save(buf,format='PNG')
+        orders.insert_one({'_id':oid,**key,'student_id':record['_id'],'months':months,'parts':parts,'allocation':allocation,'due':due,'late':late,'amount':due+late,'vpa':config[0],'status':'quoted','created_at':datetime.now(timezone.utc)})
+        return jsonify(success=True,id=oid,amount=due+late,upi_id=config[0],uri=uri,qr=base64.b64encode(buf.getvalue()).decode())
+    except Exception as e:
+        app.logger.warning('Direct UPI request failed: %s',type(e).__name__)
+        msg=str(e) if isinstance(e,ValueError) else 'Request could not be saved. If paid, contact school; do not pay again.'
+        return jsonify(success=False,error=msg,message=msg),409
+
+@app.post('/direct-upi')
+def direct_upi_web():
+    _,record=payment_context()
+    if not record: abort(404)
+    return direct_upi(record,request.get_json(silent=True) or {})
+
+@app.post('/api/parent/direct-upi')
+def direct_upi_mobile():
+    record,error=mobile_fee_context()
+    if error is not None:return error
+    return direct_upi(record,request.get_json(silent=True) or {})
+
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=False)
