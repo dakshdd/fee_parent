@@ -675,16 +675,36 @@ def create_order_core(scope, record):
         orders = master_col.database.parent_payment_orders
         if orders.find_one({**order_scope,"student_id":record["_id"],"status":"needs_review"}):
             return jsonify(error="Previous payment needs review. Contact school before paying again."),409
+        reusable = None
         for pending in orders.find({**order_scope,"student_id":record["_id"],"status":"created"}):
             remote = rz.order.fetch(pending["_id"])
-            if remote.get("status") != "created" or remote.get("attempts", 0) != 0:
-                return jsonify(error="Earlier payment attempt needs review. Contact school before paying again."),409
-        existing = orders.find_one({**order_scope,"student_id":record["_id"],"status":"created","amount":due+late,"allocation":allocation,"parts":parts,"created_at":{"$gt":datetime.now(timezone.utc)-timedelta(minutes=15)}},sort=[("created_at",-1)])
-        if existing:
-            remote = rz.order.fetch(existing["_id"])
-            if remote.get("status")=="created" and remote.get("attempts")==0 and remote.get("amount")==due+late:
-                return jsonify(order_id=existing["_id"],key=KEY,amount=due+late,parts=parts,late=late)
-            return jsonify(error="An earlier payment attempt needs review. Contact school before paying again."),409
+            if remote.get("amount") != pending["amount"] or remote.get("currency") != "INR":
+                return jsonify(error="Earlier order details mismatch. Contact school."),409
+            attempts = remote.get("attempts", 0)
+            if attempts or remote.get("status") != "created":
+                result = rz.order.payments(pending["_id"])
+                items = result.get("items", [])
+                if len(items) != attempts or result.get("count") != len(items):
+                    return jsonify(error="Earlier payment status is not yet clear. Try again later."),409
+                captured = [x for x in items if x.get("status") == "captured"]
+                if captured:
+                    if len(captured) != 1 or any(x.get("status") not in ("failed", "captured") for x in items):
+                        return jsonify(error="Earlier payment needs reconciliation. Do not pay again."),409
+                    payment = rz.payment.fetch(captured[0]["id"])
+                    if payment.get("order_id") != pending["_id"] or payment.get("amount") != pending["amount"] or payment.get("currency") != "INR" or payment.get("status") != "captured":
+                        return jsonify(error="Earlier payment details mismatch. Do not pay again."),409
+                    response = app.make_response(post_captured_payment(scope, pending, payment["id"]))
+                    if response.status_code == 200:
+                        return jsonify(error="Earlier payment verified and posted. Refresh fees before paying again."),409
+                    return response
+                if remote.get("status") != "created" or not items or any(x.get("status") != "failed" for x in items):
+                    return jsonify(error="Earlier payment is still unconfirmed. Try again later; do not pay twice."),409
+            if pending["amount"] == due+late and pending["allocation"] == allocation and pending["parts"] == parts:
+                reusable = pending
+            elif attempts:
+                return jsonify(error="Earlier failed order has a different fee selection. Retry the original selection or contact school."),409
+        if reusable:
+            return jsonify(order_id=reusable["_id"],key=KEY,amount=due+late,parts=parts,late=late)
         order = rz.order.create({"amount":due+late,"currency":"INR","receipt":secrets.token_hex(16),"notes":{"adm_code":scope["adm_code"],"school_id":scope["school_id"],"academic_session":scope["academic_session"]}})
         master_col.database.parent_payment_orders.insert_one({"_id":order["id"], **order_scope,"student_id":record["_id"],"months":selected,"parts":parts,"allocation":allocation,"due":due,"late":late,"amount":due+late,"status":"created","created_at":datetime.now(timezone.utc)})
         return jsonify(order_id=order["id"],key=KEY,amount=due+late,parts=parts,late=late)
@@ -722,6 +742,12 @@ def verify_payment_core(scope, record):
     except Exception:
         app.logger.exception("Payment verification failed")
         return jsonify(error="Unable to verify payment. Contact school with payment reference."),400
+    return post_captured_payment(scope, order, pid)
+
+
+def post_captured_payment(scope, order, pid):
+    orders=master_col.database.parent_payment_orders
+    col=master_col.database.student_sessions
     token="razorpay:"+order["_id"]
     orders.update_one({"_id":order["_id"]},{"$set":{"payment_id":pid}})
     try:
