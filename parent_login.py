@@ -661,6 +661,48 @@ def payment_quote(record, months):
     if due <= 0: raise ValueError("No outstanding fee")
     return rows, selected, parts, allocation, due, late
 
+def pending_upi_blocks(record, rows, allocation):
+    """Keep bank verification open, but block only overlapping unpaid fee heads.
+
+    A pending reference is not proof of payment. If its fee allocation has
+    already been cleared, retain it for bank reconciliation rather than posting
+    it again or blocking unrelated future fees.
+    """
+    orders = master_col.database.direct_upi_requests
+    owner = {k: record[k] for k in ("school_id", "academic_session", "adm_code")}
+    owner["student_id"] = record["_id"]
+    for item in orders.find({**owner, "status": {"$in": ["pending", "needs_review"]}}):
+        old = item.get("allocation")
+        # Unknown legacy allocation: fail closed instead of risking a second payment.
+        if not isinstance(old, dict) or not old:
+            return True
+        outstanding = []
+        for month, heads in old.items():
+            if month not in rows or not isinstance(heads, dict) or not heads:
+                return True
+            for head, amount in heads.items():
+                if head not in rows[month] or type(amount) is not int or amount < 0:
+                    return True
+                if amount > 0 and rows[month][head] > 0:
+                    outstanding.append((month, head))
+        if not outstanding:
+            # Keep the original status/UTR and admin verification workflow intact.
+            # This flag means possible duplicate or changed fee allocation, not
+            # confirmed bank credit. Never generate a receipt or refund here.
+            orders.update_one(
+                {"_id": item["_id"], **owner,
+                 "status": {"$in": ["pending", "needs_review"]}},
+                {"$set": {"reconciliation_required": True,
+                          "reconciliation_reason": "fee_allocation_already_cleared",
+                          "possible_duplicate_payment": True}}
+            )
+            continue
+        if any(allocation.get(month, {}).get(head, 0) > 0
+               for month, head in outstanding):
+            return True
+    return False
+
+
 @app.route("/create_order", methods=["POST"])
 def create_order():
     scope, record = payment_context()
@@ -703,6 +745,10 @@ def create_order_core(scope, record):
                 reusable = pending
             elif attempts:
                 return jsonify(error="Earlier failed order has a different fee selection. Retry the original selection or contact school."),409
+        # Reconcile existing captured Razorpay orders above first. Never start
+        # another checkout for fees that still have an overlapping UPI reference.
+        if pending_upi_blocks(record, rows, allocation):
+            return jsonify(error="Selected fees have a UPI payment awaiting verification. Contact school; do not pay again."),409
         if reusable:
             return jsonify(order_id=reusable["_id"],key=KEY,amount=due+late,parts=parts,late=late)
         order = rz.order.create({"amount":due+late,"currency":"INR","receipt":secrets.token_hex(16),"notes":{"adm_code":scope["adm_code"],"school_id":scope["school_id"],"academic_session":scope["academic_session"]}})
@@ -745,6 +791,17 @@ def verify_payment_core(scope, record):
     return post_captured_payment(scope, order, pid)
 
 
+def flag_cleared_upi_after_razorpay(scope, order):
+    try:
+        record = master_col.database.student_sessions.find_one(
+            {**scope, "_id": order["student_id"]}
+        )
+        if record:
+            pending_upi_blocks(record, ledger(record), {})
+    except Exception:
+        app.logger.exception("Unable to flag UPI reconciliation after Razorpay posting")
+
+
 def post_captured_payment(scope, order, pid):
     orders=master_col.database.parent_payment_orders
     col=master_col.database.student_sessions
@@ -756,6 +813,7 @@ def post_captured_payment(scope, order, pid):
             for t in record.get("fee_payments",[]):
                 if t.get("token")==token:
                     orders.update_one({"_id":order["_id"]},{"$set":{"status":"posted","receipt_no":t["receipt_no"]}})
+                    flag_cleared_upi_after_razorpay(scope, order)
                     return jsonify(status="success",receipt_no=t["receipt_no"])
             rows=ledger(record)
             if any(rows.get(m,{}).get(k,0)<v for m,heads in order["allocation"].items() for k,v in heads.items()): break
@@ -769,6 +827,7 @@ def post_captured_payment(scope, order, pid):
             res=col.update_one(filt,{"$push":{"fee_payments":t},"$inc":{"fee_version":1},"$set":{"balance_fee":newbal/100,"paid_fee":(cents(record["total_fee"])+cents(record.get("previous_pending_fee"))-newbal)/100}})
             if res.modified_count:
                 orders.update_one({"_id":order["_id"]},{"$set":{"status":"posted","receipt_no":t["receipt_no"]}})
+                flag_cleared_upi_after_razorpay(scope, order)
                 return jsonify(status="success",receipt_no=t["receipt_no"])
     except Exception:
         app.logger.exception("Captured payment posting failed")
@@ -928,36 +987,71 @@ def native_verify():
 import re, io, base64
 from urllib.parse import urlencode
 import qrcode
+from pymongo.errors import DuplicateKeyError
+from direct_upi_routing import resolve_account
 
 def upi_config(record):
-    s = get_school(record['school_id']) or {}
-    vpa = str(s.get('upi_id','')).strip()
-    if s.get('direct_upi_enabled') is True and re.fullmatch(r'[A-Za-z0-9._-]+@[A-Za-z0-9.-]+',vpa):
-        return vpa, str(s.get('upi_name') or s.get('school_name') or 'School')
-    return None
+    # Server-side routing only; the client cannot choose the school, class or VPA.
+    school = get_school(record['school_id']) or {}
+    return resolve_account(school, record.get('class'))
 
 def direct_upi(record, data):
-    config = upi_config(record)
-    if not config: return jsonify(success=False,error='Direct UPI disabled',message='Direct UPI disabled'),403
+    if not isinstance(data, dict):
+        return jsonify(success=False,error='Invalid request',message='Invalid request'),400
     orders=master_col.database.direct_upi_requests
+    refs=master_col.database.direct_upi_references
     key={k:record[k] for k in ('school_id','academic_session','adm_code')}
+    owner={**key,'student_id':record['_id']}
     try:
         if data.get('action')=='submit':
+            # A previously displayed QR retains its original receiving account.
+            # Allow its UTR submission even if the school's settings later change.
+            oid=data.get('id')
+            if not isinstance(oid,str) or not re.fullmatch(r'[0-9a-f]{32}',oid):
+                raise ValueError('Invalid payment request; contact school if paid')
             utr=str(data.get('utr','')).strip()
-            if not re.fullmatch(r'[0-9]{12}',utr): raise ValueError('Enter 12 digit UPI reference')
-            item=orders.find_one({'_id':data.get('id'),**key,'status':'quoted'})
-            if not item: raise ValueError('Request unavailable; contact school if paid')
-            # Unique reference reservation across all students, retained even after rejection.
-            master_col.database.direct_upi_references.insert_one({'_id':key['school_id']+':'+utr,'request_id':item['_id']})
-            orders.update_one({'_id':item['_id'],'status':'quoted'},{'$set':{'utr':utr,'status':'pending','submitted_at':datetime.now(timezone.utc)}})
+            if not re.fullmatch(r'[0-9]{12}',utr):
+                raise ValueError('Enter 12 digit UPI reference')
+            item=orders.find_one({'_id':oid,**owner})
+            if not item:
+                raise ValueError('Request unavailable; contact school if paid')
+            if item.get('status') in ('pending','needs_review','posted') and item.get('utr')==utr:
+                return jsonify(success=True,message='Reference already submitted. Do not pay again.')
+            if item.get('status')!='quoted':
+                raise ValueError('Request unavailable; contact school if paid')
+            # Preserve the school-wide reference reservation. Retry the same
+            # reference for the same quote if an earlier update was interrupted.
+            ref_id=key['school_id']+':'+utr
+            try:
+                refs.insert_one({'_id':ref_id,'request_id':item['_id']})
+            except DuplicateKeyError:
+                reservation=refs.find_one({'_id':ref_id})
+                if not reservation or reservation.get('request_id')!=item['_id']:
+                    raise ValueError('UPI reference already submitted. Contact school; do not pay again.')
+            result=orders.update_one({'_id':item['_id'],**owner,'status':'quoted'},
+                                     {'$set':{'utr':utr,'status':'pending','submitted_at':datetime.now(timezone.utc)}})
+            if not result.modified_count:
+                latest=orders.find_one({'_id':item['_id'],**owner})
+                if not latest or latest.get('utr')!=utr or latest.get('status') not in ('pending','needs_review','posted'):
+                    raise ValueError('Request changed. Contact school; do not pay again.')
             return jsonify(success=True,message='Submitted for bank verification. Do not pay again.')
-        if orders.find_one({**key,'status':{'$in':['pending','needs_review']}}): raise ValueError('Payment awaiting verification. Do not pay again.')
-        _,months,parts,allocation,due,late=payment_quote(record,data.get('months'))
+        if data.get('action') not in (None,'','quote'):
+            raise ValueError('Invalid UPI request')
+        config=upi_config(record)
+        if not config:
+            msg='Direct UPI unavailable for this class. Contact school.'
+            return jsonify(success=False,error=msg,message=msg),403
+        rows,months,parts,allocation,due,late=payment_quote(record,data.get('months'))
+        if pending_upi_blocks(record, rows, allocation):
+            raise ValueError('Selected fees have a UPI payment awaiting verification. Contact school; do not pay again.')
         oid=secrets.token_hex(16)
-        uri='upi://pay?'+urlencode({'pa':config[0],'pn':config[1],'am':f'{(due+late)/100:.2f}','cu':'INR','tn':oid})
+        vpa=config['upi_id']; holder=config['upi_name']; group=config['group']
+        uri='upi://pay?'+urlencode({'pa':vpa,'pn':holder,'am':f'{(due+late)/100:.2f}','cu':'INR','tn':oid})
         buf=io.BytesIO(); qrcode.make(uri).save(buf,format='PNG')
-        orders.insert_one({'_id':oid,**key,'student_id':record['_id'],'months':months,'parts':parts,'allocation':allocation,'due':due,'late':late,'amount':due+late,'vpa':config[0],'status':'quoted','created_at':datetime.now(timezone.utc)})
-        return jsonify(success=True,id=oid,amount=due+late,upi_id=config[0],uri=uri,qr=base64.b64encode(buf.getvalue()).decode())
+        # Snapshot the exact QR payee and class at quote time. Never overwrite
+        # these fields on submit or approval, even after class/settings changes.
+        orders.insert_one({'_id':oid,**owner,'months':months,'parts':parts,'allocation':allocation,'due':due,'late':late,'amount':due+late,'vpa':vpa,'upi_name':holder,'upi_account_group':group,'class_at_quote':str(record.get('class') or ''),'section_at_quote':str(record.get('sec') or ''),'status':'quoted','created_at':datetime.now(timezone.utc)})
+        return jsonify(success=True,id=oid,amount=due+late,upi_id=vpa,upi_name=holder,account_group=group,account_group_label=config['group_label'],uri=uri,qr=base64.b64encode(buf.getvalue()).decode())
     except Exception as e:
         app.logger.warning('Direct UPI request failed: %s',type(e).__name__)
         msg=str(e) if isinstance(e,ValueError) else 'Request could not be saved. If paid, contact school; do not pay again.'
