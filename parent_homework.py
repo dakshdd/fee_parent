@@ -2,6 +2,7 @@
 from flask import Blueprint, request, jsonify, current_app
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from db import master_col, homework_collection
+from pymongo.errors import PyMongoError
 
 homework_bp = Blueprint("parent_homework", __name__)
 
@@ -80,6 +81,7 @@ def parent_homework():
             "homework": result
         }), 200
 
+    except PyMongoError:raise
     except Exception:
         current_app.logger.exception("Parent homework API error")
 

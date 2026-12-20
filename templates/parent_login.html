@@ -252,7 +252,7 @@
     {% endfor %}
     {% endwith %}
 
-    <form method="POST">
+    <form method="POST"><input type="hidden" name="csrf" value="{{ login_csrf() }}">
 
       <label>Admission Code</label>
 

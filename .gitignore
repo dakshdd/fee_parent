@@ -3,3 +3,9 @@
 !.env.example
 __pycache__/
 *.pyc
+.sgn_parent_session_key
+static/uploads/
+*.rar
+*.zip
+.venv/
+venv/

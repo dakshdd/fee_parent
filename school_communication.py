@@ -31,7 +31,8 @@ def communication(kind):
     elif kind == 'chat':
         query = dict(scope, student_id=str(student['_id']))
         if request.method == 'POST':
-            body = clean((request.get_json(silent=True) or {}).get('body'), 2000)
+            data=request.get_json(silent=True)
+            body=clean(data.get('body'),2000) if isinstance(data,dict) else ''
             if not body:
                 return jsonify(success=False, message='Message required'), 400
             db['school_messages'].insert_one(dict(query, body=body, sender='parent', created=stamp(), read=False))
