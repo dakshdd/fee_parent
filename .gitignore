@@ -9,3 +9,5 @@ static/uploads/
 *.zip
 .venv/
 venv/
+__pycache__/
+*.pyc
