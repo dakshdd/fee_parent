@@ -554,7 +554,7 @@ def session_view(student, record):
             continue
         history.append(dict(receipt=t.get("receipt_no", ""), date=display_date(t.get("date")), months=", ".join(t.get("months", [])), paid=t.get("paid",0)/100, fine=t.get("late",0)/100, allocation=head_history(t)))
     session.setdefault("payment_csrf", secrets.token_urlsafe(32))
-    # Store large head selections server-side, not in the signed session cookie.
+    # Keep the one-time mobile selection handoff and discard legacy head selections.
     mobile_selection=None
     handoff_key=session.pop("mobile_selection_key",None)
     if handoff_key:
@@ -565,7 +565,9 @@ def session_view(student, record):
         if item:mobile_selection=item.get("selection")
     if mobile_selection is None:
         mobile_selection={"months":session.pop("mobile_months", [])}
-    if mobile_selection.get("collection_type")=="head" and (mobile_selection.get("academic_session")!=record["academic_session"] or mobile_selection.get("fee_version")!=record.get("fee_version",0)):
+    try:
+        mobile_selection=payment_selection(mobile_selection)
+    except ValueError:
         mobile_selection={}
     return render_template("session_dashboard.html", mobile_selection=mobile_selection, fee_version=record.get("fee_version",0), payment_csrf=session["payment_csrf"], payment_enabled=bool(rz), upi_enabled=bool(upi_config(record)), student={**student, **{k:record[k] for k in ("class","sec","student_name") if k in record}}, school=school(record), selected=record["academic_session"], rows=rows, names=names, history=history, status=record.get("status",""), total=sum(sum(r.values()) for r in rows.values())/100)
 
@@ -600,53 +602,36 @@ def payment_context():
     scope={**session_scope(student),"academic_session":student["academic_session"],"status":"Active"}
     return scope,student
 
-def payment_quote(record, months=None, *, selection=None):
-    """Quote exact outstanding allocations in integer paise.
-    Old month-list callers remain supported; head selection is explicit and
-    bound to the student's current academic session and ledger version.
-    """
-    data = selection if selection is not None else {"months": months}
+def require_full_month_selection(data):
+    """Parents may initiate only full outstanding month-wise payments."""
     if not isinstance(data, dict):
         raise ValueError("Invalid payment selection")
-    kind = data.get("collection_type", "month")
+    if data.get("collection_type", "month") != "month" or "head_amounts" in data:
+        raise ValueError("Only full month-wise payment is available. Contact the school for partial or head-wise payment.")
+
+def payment_quote(record, months=None, *, selection=None):
+    """Calculate the complete outstanding balance through the selected months.
+    All new web/mobile Razorpay and Direct UPI quotes use this policy.
+    Previously posted allocations are still read from the shared ledger.
+    """
+    data = selection if selection is not None else {"months": months}
+    require_full_month_selection(data)
+    months = data.get("months")
+    if not isinstance(months, list) or not months or any(m not in [*MONTHS,"Previous Pending"] for m in months):
+        raise ValueError("Select valid months")
     rows = ledger(record)
-    if kind == "head":
-        if data.get("academic_session") != record["academic_session"] or type(data.get("fee_version")) is not int or data["fee_version"] != record.get("fee_version", 0):
-            raise ValueError("Fee ledger changed. Refresh fees and select again.")
-        requested = data.get("head_amounts")
-        if not isinstance(requested, dict) or not requested or data.get("months"):
-            raise ValueError("Select at least one fee head")
-        for month, heads in requested.items():
-            if month not in rows or not isinstance(heads, dict) or not heads:
-                raise ValueError("Invalid fee period")
-            for head, value in heads.items():
-                if type(value) is not int or value <= 0 or value > rows[month].get(head, 0):
-                    raise ValueError("Fee head amount exceeds outstanding or is invalid. Refresh fees.")
-        allocation = {m: {k: requested[m][k] for k in row if k in requested[m]}
-                      for m, row in rows.items() if m in requested}
-        selected = list(allocation)
-        parts = {"session": 0, "previous": 0, "selected": 0}
-        for m, heads in allocation.items():
-            parts["session" if m == "Previous Pending" else "selected"] += sum(heads.values())
-    elif kind == "month":
-        if "head_amounts" in data:
-            raise ValueError("Select Head Wise payment for individual amounts")
-        months = data.get("months")
-        if not isinstance(months, list) or not months or any(m not in [*MONTHS,"Previous Pending"] for m in months):
-            raise ValueError("Select valid months")
-        selected, parts = selection_breakdown(rows, months)
-        allocation = {m: {k:v for k,v in rows[m].items() if v} for m in selected}
-    else:
-        raise ValueError("Invalid payment selection")
+    selected, parts = selection_breakdown(rows, months)
+    allocation = {m: {k:v for k,v in rows[m].items() if v} for m in selected}
     due = sum(parts.values())
     late = sum(max(0, (datetime.now(IST).date()-date(int(record["academic_session"].split("-")[0])+(MONTHS.index(m)>=9),(MONTHS.index(m)+3)%12+1,10)).days)*500 for m in selected if m in MONTHS)
     if due <= 0: raise ValueError("No outstanding fee")
+    # Optional client total is a confirmation only, not a payment amount override.
+    check_reviewed_amount(data, due+late)
     return rows, selected, parts, allocation, due, late
 
 def payment_selection(data):
-    """Keep only the quoted selection (not client payment details)."""
-    if data.get("collection_type") == "head":
-        return {k: data[k] for k in ("collection_type", "head_amounts", "academic_session", "fee_version")}
+    """Keep only approved month selections in a checkout ticket."""
+    require_full_month_selection(data)
     return {"months": data.get("months")}
 
 def check_reviewed_amount(data, total, *, required=False):
@@ -836,7 +821,7 @@ def create_order_core(scope,record):
             order=rz.order.create({"amount":due+late,"currency":"INR","receipt":secrets.token_hex(16),"notes":{"adm_code":scope["adm_code"],"school_id":scope["school_id"],"academic_session":scope["academic_session"]}})
             if not isinstance(order.get("id"),str) or order.get("amount")!=due+late or order.get("currency")!="INR":
                 return jsonify(error="Unable to confirm payment order. Contact school."),409
-            db.parent_payment_orders.insert_one({"_id":order["id"],**order_owner(scope,record),"months":selected,"parts":parts,"allocation":allocation,"collection_type":data.get("collection_type","month"),"due":due,"late":late,"amount":due+late,"status":"created","created_at":datetime.now(timezone.utc)})
+            db.parent_payment_orders.insert_one({"_id":order["id"],**order_owner(scope,record),"months":selected,"parts":parts,"allocation":allocation,"collection_type":"month","due":due,"late":late,"amount":due+late,"status":"created","created_at":datetime.now(timezone.utc)})
             return jsonify(order_id=order["id"],key=KEY,amount=due+late,parts=parts,late=late)
     except PaymentBusy as e:return jsonify(error=str(e)),409
     except ValueError as e:return jsonify(error=str(e)),409
@@ -1042,7 +1027,7 @@ def mobile_fees():
         rows = ledger(record)
         names = {k:h.get('name', k) for k,h in record['fee_heads'].items()}
         names['previous_pending'] = 'Previous Session Dues'
-        return jsonify(success=True, head_payment_enabled=True, fee_version=record.get('fee_version',0), academic_session=record["academic_session"], currency='INR', amount_unit='paise', student={'adm_code':record['adm_code'], 'student_name':record.get('student_name',''), 'class':record.get('class',''), 'section':record.get('sec','')}, heads=names, periods=[{'month':m,'heads':r,'outstanding':sum(r.values()),'selectable':sum(r.values())>0} for m,r in rows.items()], total_fee=cents(record['total_fee']), previous_pending=cents(record.get('previous_pending_fee')), outstanding=sum(sum(r.values()) for r in rows.values()), payment_enabled=bool(rz), upi_enabled=bool(upi_config(record)))
+        return jsonify(success=True, head_payment_enabled=False, fee_version=record.get('fee_version',0), academic_session=record["academic_session"], currency='INR', amount_unit='paise', student={'adm_code':record['adm_code'], 'student_name':record.get('student_name',''), 'class':record.get('class',''), 'section':record.get('sec','')}, heads=names, periods=[{'month':m,'heads':r,'outstanding':sum(r.values()),'selectable':sum(r.values())>0} for m,r in rows.items()], total_fee=cents(record['total_fee']), previous_pending=cents(record.get('previous_pending_fee')), outstanding=sum(sum(r.values()) for r in rows.values()), payment_enabled=bool(rz), upi_enabled=bool(upi_config(record)))
     except Exception:
         app.logger.exception('Mobile fee ledger failed')
         return jsonify(success=False, message='Fee ledger unavailable'), 409
@@ -1054,7 +1039,7 @@ def mobile_fee_quote():
     try:
         data=request_data()
         _, selected, parts, allocation, due, late = payment_quote(record, selection=data)
-        return jsonify(success=True, amount_unit='paise', months=selected, parts=parts, allocation=allocation, collection_type=data.get("collection_type","month"), due=due, late=late, amount=due+late)
+        return jsonify(success=True, amount_unit='paise', months=selected, parts=parts, allocation=allocation, collection_type="month", due=due, late=late, amount=due+late)
     except ValueError as exc:
         return jsonify(success=False, message=str(exc)),409
     except (KeyError, ArithmeticError, TypeError):
@@ -1100,7 +1085,7 @@ def mobile_checkout():
     data=request_data()
     try:
         _,_,_,_,due,late=payment_quote(record,selection=data)
-        check_reviewed_amount(data,due+late,required=data.get("collection_type")=="head")
+        check_reviewed_amount(data,due+late)
         selection=payment_selection(data)
     except ValueError as exc:
         return jsonify(success=False, message=str(exc)),409
@@ -1128,12 +1113,19 @@ def mobile_checkout_page():
         if not student or session_scope(student)['school_id'] != item['school_id'] or student['academic_session'] != item.get('academic_session') or student['adm_code'] != item.get('adm_code'): abort(403)
         record = master_col.database.student_sessions.find_one({**session_scope(student),'academic_session':student['academic_session']})
         if not record: abort(404)
+        # A previously issued head-wise browser ticket is not a completed
+        # payment. Never turn it into a new partial checkout.
+        try:
+            selection=payment_selection(item.get('selection') or {'months':item.get('months',[])})
+            payment_quote(record,selection=selection)
+        except (ValueError,KeyError,TypeError,ArithmeticError):
+            return 'Fee selection is no longer available. Return to the app, refresh fees and select full months.', 409
         start_web_session(student)
         handoff_key="selection:"+secrets.token_hex(24)
         master_col.database.mobile_checkout_tickets.insert_one({
             "_id":handoff_key,"purpose":"dashboard_selection","school_id":record["school_id"],
             "adm_code":record["adm_code"],"academic_session":record["academic_session"],"student_id":record["_id"],
-            "selection":item.get('selection') or {'months':item.get('months',[])},
+            "selection":selection,
             "expires_at":datetime.now(timezone.utc)+timedelta(minutes=3)})
         session['mobile_selection_key']=handoff_key
         response = make_response(redirect(url_for('dashboard'), code=303))
@@ -1152,9 +1144,10 @@ def native_order():
         return jsonify(success=False,message='Session changed. Refresh fees.'),409
     try:
         _, _, _, _, due, late = payment_quote(record, selection=body)
-        if type(body.get('amount')) is not int or body.get('amount') != due+late:
-            return jsonify(success=False,message='Fee amount changed. Refresh fees.'),409
-    except Exception:
+        check_reviewed_amount(body,due+late,required=True)
+    except ValueError as exc:
+        return jsonify(success=False,message=str(exc)),409
+    except (KeyError,ArithmeticError,TypeError):
         return jsonify(success=False,message='Unable to quote fees'),409
     scope = {**session_scope(record),'academic_session':record['academic_session'],'status':'Active'}
     response = app.make_response(create_order_core(scope,record))
@@ -1294,7 +1287,7 @@ def direct_upi_locked(record, data):
         buf=io.BytesIO(); qrcode.make(uri).save(buf,format='PNG')
         # Snapshot the exact QR payee and class at quote time. Never overwrite
         # these fields on submit or approval, even after class/settings changes.
-        if not reuse:orders.insert_one({'_id':oid,**owner,'months':months,'parts':parts,'allocation':allocation,'collection_type':data.get('collection_type','month'),'due':due,'late':late,'amount':due+late,'vpa':vpa,'upi_name':holder,'upi_account_group':group,'upi_account_group_label':config['group_label'],'class_at_quote':str(record.get('class') or ''),'section_at_quote':str(record.get('sec') or ''),'status':'quoted','created_at':datetime.now(timezone.utc)})
+        if not reuse:orders.insert_one({'_id':oid,**owner,'months':months,'parts':parts,'allocation':allocation,'collection_type':'month','due':due,'late':late,'amount':due+late,'vpa':vpa,'upi_name':holder,'upi_account_group':group,'upi_account_group_label':config['group_label'],'class_at_quote':str(record.get('class') or ''),'section_at_quote':str(record.get('sec') or ''),'status':'quoted','created_at':datetime.now(timezone.utc)})
         return jsonify(success=True,id=oid,amount=due+late,due=due,late=late,upi_id=vpa,upi_name=holder,account_group=group,account_group_label=config['group_label'],uri=uri,qr=base64.b64encode(buf.getvalue()).decode())
     except Exception as e:
         app.logger.warning('Direct UPI request failed: %s',type(e).__name__)
